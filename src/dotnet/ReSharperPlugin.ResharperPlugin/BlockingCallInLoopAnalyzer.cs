@@ -189,13 +189,19 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
 
         foreach (var decl in declarations)
         {
-            // TODO: Testar com mais FunctionsDeclarations...
-            // if (decl is not ICSharpFunctionDeclaration functionDecl) continue;
-            if (decl is not ILocalFunctionDeclaration functionDecl) continue;
-            if (functionDecl.Body == null) continue;
+            ICSharpTreeNode? body = decl switch
+            {
+                ICSharpFunctionDeclaration func => func.Body,
+                ILocalFunctionDeclaration local => local.Body,
+                IAnonymousFunctionExpression anon => anon.HasCodeBody() // lambda body
+                    ? anon.GetCodeBody().BlockBody 
+                    : null, 
+                _ => null
+            };
 
-            // This is the CORRECT way in 2024.3+
-            foreach (var node in functionDecl.Body.ThisAndDescendants())
+            if (body == null) continue;
+
+            foreach (var node in body.ThisAndDescendants())
             {
                 if (node is not IInvocationExpression invocation) continue;
 
@@ -205,17 +211,17 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
                 var targetTypeName = (resolved as ITypeMember)?
                     .GetContainingType()?.GetClrName().FullName ?? "";
 
-                // Direct blocking call?
+                // 1. Direct known blocking call?
                 if (IsKnownBlocking(targetMethod.ShortName, targetTypeName))
                 {
-                    OurLogger.Verbose($"Found blocking call: {targetMethod.ShortName}");
+                    OurLogger.Verbose($"[Deep:{depth}] Blocking call: {targetMethod.ShortName} in {method.ShortName}");
                     return true;
                 }
 
-                // Recurse into user methods (only if they have source)
-                if (!targetTypeName.StartsWith("System.") &&
+                // 2. Recurse into user-defined methods (skip framework code)
+                if (targetMethod.GetDeclarations().Count > 0 &&
+                    !targetTypeName.StartsWith("System.") &&
                     !targetTypeName.StartsWith("Microsoft.") &&
-                    targetMethod.GetDeclarations().Count > 0 &&
                     depth < MaxRecursionDepth)
                 {
                     if (ContainsBlockingCallRecursive(targetMethod, depth + 1))
