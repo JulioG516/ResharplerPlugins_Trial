@@ -21,24 +21,97 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
 
     private static readonly HashSet<string> BlockingMethodNames = new()
     {
-        "GetAsync", "PostAsync", "PutAsync", "DeleteAsync", "SendAsync", "PatchAsync",
-        "ReadAllText", "ReadAllTextAsync", "WriteAllText", "WriteAllTextAsync",
-        "ReadAllLines", "ReadAllLinesAsync", "WriteAllLines", "WriteAllLinesAsync",
-        "ReadAllBytes", "ReadAllBytesAsync", "WriteAllBytes", "WriteAllBytesAsync",
-        "ToList", "ToArray", "First", "FirstOrDefault", "Single", "SingleOrDefault",
-        "Count", "Any", "SaveChanges", "Execute", "Query", "QuerySingle", "ExecuteScalar",
-        "WriteLine", "Sleep", "Delay"
+        // === HTTP CLIENT (System.Net.Http) ===
+        // Async HTTP requests - even awaited, they're blocking in tight loops due to network latency
+        "GetAsync", // HttpClient.GetAsync(url) - fetches from URL
+        "PostAsync", // HttpClient.PostAsync(url, content) - sends POST
+        "PutAsync", // HttpClient.PutAsync(url, content) - sends PUT
+        "DeleteAsync", // HttpClient.DeleteAsync(url) - sends DELETE
+        "SendAsync", // HttpClient.SendAsync(request) - generic HTTP send
+        "PatchAsync", // HttpClient.PatchAsync(url, content) - sends PATCH
+        "GetStringAsync", // HttpClient.GetStringAsync(url) - fetches and deserializes string
+        // Sync HTTP (rare but deadly)
+        "Get", "Post", "Put", "Delete", "Send", "Patch", "GetString",
+
+        // === RESTSHARP (RestSharp) ===
+        // RestSharp HTTP execution - wraps HttpClient, but still network-blocking
+        "Execute", // client.Execute(request) - sync HTTP execution (any method)
+        "ExecuteAsync", // client.ExecuteAsync(request) - async HTTP execution
+        "ExecuteGet", // client.ExecuteGet(request) - GET-specific sync
+        "ExecuteGetAsync", // client.ExecuteGetAsync(request) - GET-specific async
+        "ExecutePost", // client.ExecutePost(request) - POST-specific sync
+        "ExecutePostAsync", // client.ExecutePost(request) - POST-specific async
+        "ExecutePut", // client.ExecutePut(request) - PUT-specific sync
+        "ExecutePutAsync", // client.ExecutePut(request) - PUT-specific async
+        "ExecuteDelete", // client.ExecuteDelete(request) - DELETE-specific sync
+        "ExecuteDeleteAsync", // client.ExecuteDelete(request) - DELETE-specific async
+
+        // === FILE I/O (System.IO) ===
+        // Synchronous file reads/writes - disk-blocking
+        "ReadAllText", // File.ReadAllText(path) - reads entire file as string
+        "WriteAllText", // File.WriteAllText(path, content) - writes string to file
+        "ReadAllLines", // File.ReadAllLines(path) - reads file as string array
+        "WriteAllLines", // File.WriteAllLines(path, lines) - writes string array to file
+        "ReadAllBytes", // File.ReadAllBytes(path) - reads file as byte array
+        "WriteAllBytes", // File.WriteAllBytes(path, bytes) - writes byte array to file
+        // Async variants (still blocking in loops due to I/O)
+        "ReadAllTextAsync", "WriteAllTextAsync", "ReadAllLinesAsync", "WriteAllLinesAsync", "ReadAllBytesAsync",
+        "WriteAllBytesAsync",
+
+        // === ENTITY FRAMEWORK CORE (Microsoft.EntityFrameworkCore) ===
+        // DbSet/LINQ materialization - executes DB query and blocks on results
+        "ToList", // db.Users.ToList() - executes query, loads all to memory
+        "ToArray", // db.Users.ToArray() - executes query, loads to array
+        "First", // db.Users.First() - executes query, returns first
+        "FirstOrDefault", // db.Users.FirstOrDefault() - executes query, returns first or default
+        "Single", // db.Users.Single() - executes query, returns exactly one
+        "SingleOrDefault", // db.Users.SingleOrDefault() - executes query, returns one or default
+        "Count", // db.Users.Count() - executes COUNT query
+        "Any", // db.Users.Any() - executes EXISTS query
+        // DbContext changes - flushes to DB
+        "SaveChanges", // context.SaveChanges() - commits changes to DB
+        "SaveChangesAsync", // context.SaveChangesAsync() - async commit
+
+        // === DAPPER ===
+        // Database execution/queries - blocks on DB roundtrip
+        // "Execute", // connection.Execute(sql) - executes non-query SQL
+        "Query", // connection.Query<T>(sql) - executes query, maps to list
+        "QuerySingle", // connection.QuerySingle<T>(sql) - executes, returns single
+        "QuerySingleOrDefault", // connection.QuerySingleOrDefault<T>(sql) - single or default
+        "ExecuteScalar", // connection.ExecuteScalar(sql) - executes, returns scalar
+
+        // === GENERAL / MISC ===
+        // Console output - surprisingly blocking in high-volume loops (flushes)
+        "WriteLine", // Console.WriteLine(msg) - writes to stdout
+        // Thread/Task delays - explicitly blocking
+        "Sleep", // Thread.Sleep(ms) - blocks current thread
+        "Delay", // Task.Delay(ms) - async delay, but still yields
     };
 
     private static readonly HashSet<string> BlockingTypes = new()
     {
-        "System.Net.Http.HttpClient",
-        "System.IO.File",
-        "System.IO.Directory",
-        "System.IO.Path",
-        "System.Console",
-        "System.Threading.Thread",
-        "System.Threading.Tasks.Task"
+        // === HTTP CLIENT ===
+        "System.Net.Http.HttpClient", // All HTTP operations
+
+        // === RESTSHARP ===
+        "RestSharp.RestClient", // Main client for Execute* methods
+
+        // === FILE I/O ===
+        "System.IO.File", // Static file ops
+        "System.IO.Directory", // Directory enumeration/creation (can be I/O heavy)
+        "System.IO.Path", // Path ops (light, but include for completeness)
+
+        // === EF CORE / DB CONTEXTS ===
+        // Note: Methods like ToList are on IQueryable (extension), but we catch via method name + type prefix in IsKnownBlocking
+        // DbSet types are generic, so we use prefix matching for Microsoft.EntityFrameworkCore
+
+        // === DAPPER ===
+        // Dapper methods are extensions on IDbConnection, so catch via method name + prefix
+
+        // === MISC ===
+        "System.Console", // Console output
+        "System.Threading.Thread", // Thread.Sleep
+        "System.Threading.Tasks.Task" // Task.Delay
     };
 
     protected override void Run(IInvocationExpression element, ElementProblemAnalyzerData data,
@@ -106,7 +179,7 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
                 Severity.WARNING));
         }
     }
-    
+
     private bool ContainsBlockingCallRecursive(IParametersOwner method, int depth)
     {
         if (depth > MaxRecursionDepth) return false;
@@ -153,13 +226,33 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
 
         return false;
     }
-    
+
     private bool IsKnownBlocking(string name, string type)
     {
-        return BlockingMethodNames.Contains(name) &&
-               (BlockingTypes.Contains(type) ||
-                type.StartsWith("System.IO") ||
-                type.StartsWith("Microsoft.EntityFrameworkCore"));
+        // Base check: exact type + method
+        if (BlockingMethodNames.Contains(name) && BlockingTypes.Contains(type))
+            return true;
+
+        // Prefix matching for libraries with dynamic/generic types
+        if (BlockingMethodNames.Contains(name))
+        {
+            if (type.StartsWith("Microsoft.EntityFrameworkCore") || // EF Core extensions on DbSet/IQueryable
+                type.StartsWith("Dapper") || // Dapper extensions on IDbConnection
+                type.StartsWith("RestSharp")) // RestSharp client/methods
+            {
+                OurLogger.Verbose($"[Blocking] Matched prefix '{type}' + method '{name}' (e.g., EF/Dapper/RestSharp)");
+                return true;
+            }
+        }
+
+        // File/IO prefix (for any System.IO extensions)
+        if (type.StartsWith("System.IO") && BlockingMethodNames.Contains(name))
+        {
+            OurLogger.Verbose($"[Blocking] Matched IO prefix '{type}' + method '{name}'");
+            return true;
+        }
+
+        return false;
     }
 
     private bool IsTaskType(IType type)
