@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using JetBrains.Diagnostics;
 using JetBrains.DocumentModel;
 using JetBrains.ReSharper.Feature.Services.Daemon;
 using JetBrains.ReSharper.Psi;
@@ -7,15 +6,12 @@ using JetBrains.ReSharper.Psi.CSharp;
 using JetBrains.ReSharper.Psi.CSharp.Tree;
 using JetBrains.ReSharper.Psi.Tree;
 using JetBrains.Util;
-using JetBrains.Util.Logging;
 
 namespace ReSharperPlugin.ResharperPlugin;
 
 [ElementProblemAnalyzer(typeof(IInvocationExpression))]
 public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpression>
 {
-    private static readonly ILogger OurLogger = Logger.GetLogger(typeof(BlockingCallInLoopAnalyzer));
-
     // Limit how deep we look to avoid freezing the IDE (Loop -> Method -> Method -> Blocking)
     private const int MaxRecursionDepth = 2;
 
@@ -214,7 +210,6 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
                 // 1. Direct known blocking call?
                 if (IsKnownBlocking(targetMethod.ShortName, targetTypeName))
                 {
-                    OurLogger.Verbose($"[Deep:{depth}] Blocking call: {targetMethod.ShortName} in {method.ShortName}");
                     return true;
                 }
 
@@ -246,7 +241,6 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
                 type.StartsWith("Dapper") || // Dapper extensions on IDbConnection
                 type.StartsWith("RestSharp")) // RestSharp client/methods
             {
-                OurLogger.Verbose($"[Blocking] Matched prefix '{type}' + method '{name}' (e.g., EF/Dapper/RestSharp)");
                 return true;
             }
         }
@@ -254,7 +248,6 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
         // File/IO prefix (for any System.IO extensions)
         if (type.StartsWith("System.IO") && BlockingMethodNames.Contains(name))
         {
-            OurLogger.Verbose($"[Blocking] Matched IO prefix '{type}' + method '{name}'");
             return true;
         }
 
@@ -311,8 +304,6 @@ public class BlockingCallInLoopHighlighting : IHighlighting
 // ---------------------------------------------------------
 public static class InvocationExtensions
 {
-    private static readonly ILogger OurLogger = Logger.GetLogger(typeof(InvocationExtensions));
-
     public static bool IsAccessedWithResultOrWait(this IInvocationExpression invocation)
     {
         if (invocation.Parent is not IReferenceExpression refExpr)
@@ -321,7 +312,6 @@ public static class InvocationExtensions
         // Check for .Result
         if (refExpr.NameIdentifier?.Name == "Result")
         {
-            OurLogger.LogMessage(LoggingLevel.WARN, $"-> Found .Result on {invocation.GetText()}");
             return true;
         }
 
@@ -331,9 +321,7 @@ public static class InvocationExtensions
             // Ensure it's actually called: .Wait() 
             // The Parent of the Reference (.Wait) must be an Invocation (())
             bool isWaitCall = refExpr.Parent is IInvocationExpression;
-            if (isWaitCall)
-                OurLogger.LogMessage(LoggingLevel.WARN, $"-> Found .Wait() on {invocation.GetText()}");
-
+            
             return isWaitCall;
         }
 
@@ -347,7 +335,6 @@ public static class InvocationExtensions
             getAwaiterRef.Parent is IInvocationExpression getAwaiterInvoke &&
             getAwaiterInvoke.Parent is IReferenceExpression { NameIdentifier.Name: "GetResult" } getResultRef)
         {
-            OurLogger.LogMessage(LoggingLevel.WARN, $"-> Found .GetAwaiter().GetResult() on {invocation.GetText()}");
             return true;
         }
 
