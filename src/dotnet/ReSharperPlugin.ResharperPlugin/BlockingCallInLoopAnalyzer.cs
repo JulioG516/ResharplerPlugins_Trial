@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using JetBrains.DocumentModel;
 using JetBrains.ReSharper.Feature.Services.Daemon;
@@ -178,51 +179,81 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
 
     private bool ContainsBlockingCallRecursive(IParametersOwner method, int depth)
     {
-        if (depth > MaxRecursionDepth) return false;
+        if (method == null || depth > MaxRecursionDepth) return false;
 
-        var declarations = method.GetDeclarations();
-        if (declarations.IsEmpty()) return false;
-
-        foreach (var decl in declarations)
+        try
         {
-            ICSharpTreeNode? body = decl switch
+            var declarations = method.GetDeclarations();
+            if (declarations.IsEmpty()) return false;
+
+            foreach (var decl in declarations)
             {
-                ICSharpFunctionDeclaration func => func.Body,
-                ILocalFunctionDeclaration local => local.Body,
-                IAnonymousFunctionExpression anon => anon.HasCodeBody() // lambda body
-                    ? anon.GetCodeBody().BlockBody 
-                    : null, 
-                _ => null
-            };
+                if (!decl.IsValid()) continue;
 
-            if (body == null) continue;
-
-            foreach (var node in body.ThisAndDescendants())
-            {
-                if (node is not IInvocationExpression invocation) continue;
-
-                var resolved = invocation.Reference?.Resolve().DeclaredElement;
-                if (resolved is not IParametersOwner targetMethod) continue;
-
-                var targetTypeName = (resolved as ITypeMember)?
-                    .GetContainingType()?.GetClrName().FullName ?? "";
-
-                // 1. Direct known blocking call?
-                if (IsKnownBlocking(targetMethod.ShortName, targetTypeName))
+                ICSharpTreeNode? body = decl switch
                 {
-                    return true;
-                }
+                    ICSharpFunctionDeclaration f => f.Body,
+                    ILocalFunctionDeclaration l => l.Body,
 
-                // 2. Recurse into user-defined methods (skip framework code)
-                if (targetMethod.GetDeclarations().Count > 0 &&
-                    !targetTypeName.StartsWith("System.") &&
-                    !targetTypeName.StartsWith("Microsoft.") &&
-                    depth < MaxRecursionDepth)
+                    // LAMBDA: => { ... }  (block body)
+                    IAnonymousFunctionExpression anon when anon.HasCodeBody() =>
+                        anon.GetCodeBody().BlockBody,
+
+                    // Expression-bodied lambda: x => x.ToString() → no block, skip
+                    IAnonymousFunctionExpression => null,
+
+                    _ => null
+                };
+
+                if (body == null || !body.IsValid()) continue;
+
+                foreach (var node in body.ThisAndDescendants())
                 {
-                    if (ContainsBlockingCallRecursive(targetMethod, depth + 1))
+                    if (node is not IInvocationExpression invocation || !invocation.IsValid()) continue;
+
+                    var reference = invocation.Reference;
+                    if (reference == null) continue;
+
+                    var resolveResult = reference.Resolve();
+                    if (!resolveResult.IsValid() ||
+                        resolveResult.DeclaredElement is not IParametersOwner targetMethod) continue;
+
+                    string targetTypeName = "Unknown";
+                    try
+                    {
+                        if (targetMethod is ITypeMember typeMember)
+                        {
+                            var containingType = typeMember.GetContainingType();
+                            targetTypeName = containingType?.GetClrName().FullName ?? "Unknown";
+                        }
+                    }
+                    catch
+                    {
+                        targetTypeName = "ErrorResolvingType";
+                    }
+
+                    if (IsKnownBlocking(targetMethod.ShortName, targetTypeName))
+                    {
                         return true;
+                    }
+
+                    // Recurse into user code only
+                    if (depth < MaxRecursionDepth &&
+                        targetMethod.GetDeclarations().Count > 0 &&
+                        !targetTypeName.StartsWith("System.") &&
+                        !targetTypeName.StartsWith("Microsoft.") &&
+                        !targetTypeName.StartsWith("JetBrains.") &&
+                        !targetTypeName.StartsWith("<"))
+                    {
+                        if (ContainsBlockingCallRecursive(targetMethod, depth + 1))
+                            return true;
+                    }
                 }
             }
+        }
+        catch (Exception ex)
+        {
+            return false;
         }
 
         return false;
@@ -321,7 +352,7 @@ public static class InvocationExtensions
             // Ensure it's actually called: .Wait() 
             // The Parent of the Reference (.Wait) must be an Invocation (())
             bool isWaitCall = refExpr.Parent is IInvocationExpression;
-            
+
             return isWaitCall;
         }
 
