@@ -14,22 +14,20 @@ namespace ReSharperPlugin.ResharperPlugin;
 [ElementProblemAnalyzer(typeof(IInvocationExpression))]
 public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpression>
 {
-    // Logger for debugging
     private static readonly ILogger OurLogger = Logger.GetLogger(typeof(BlockingCallInLoopAnalyzer));
+
+    // Limit how deep we look to avoid freezing the IDE (Loop -> Method -> Method -> Blocking)
+    private const int MaxRecursionDepth = 2;
 
     private static readonly HashSet<string> BlockingMethodNames = new()
     {
-        // HttpClient
         "GetAsync", "PostAsync", "PutAsync", "DeleteAsync", "SendAsync", "PatchAsync",
-        // File I/O
         "ReadAllText", "ReadAllTextAsync", "WriteAllText", "WriteAllTextAsync",
         "ReadAllLines", "ReadAllLinesAsync", "WriteAllLines", "WriteAllLinesAsync",
         "ReadAllBytes", "ReadAllBytesAsync", "WriteAllBytes", "WriteAllBytesAsync",
-        // DB
         "ToList", "ToArray", "First", "FirstOrDefault", "Single", "SingleOrDefault",
         "Count", "Any", "SaveChanges", "Execute", "Query", "QuerySingle", "ExecuteScalar",
-        // Console
-        "WriteLine"
+        "WriteLine", "Sleep", "Delay"
     };
 
     private static readonly HashSet<string> BlockingTypes = new()
@@ -38,107 +36,137 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
         "System.IO.File",
         "System.IO.Directory",
         "System.IO.Path",
-        "System.Console"
+        "System.Console",
+        "System.Threading.Thread",
+        "System.Threading.Tasks.Task"
     };
 
     protected override void Run(IInvocationExpression element, ElementProblemAnalyzerData data,
         IHighlightingConsumer consumer)
     {
-        // DEBUG: Log that we visited a node (comment out if too noisy)
-        OurLogger.Verbose($"Visiting: {element.GetText()}");
-
         // 1. Are we inside a loop?
-        if (element.GetContainingNode<ILoopStatement>(true) == null) 
-            return;
+        if (element.GetContainingNode<ILoopStatement>(true) == null) return;
 
-        // 2. Resolve the method/function being called
-        // CHANGED: We use IParametersOwner to catch both Class Methods and Local Functions
+        // 2. Resolve the method
         var declaredElement = element.Reference?.Resolve().DeclaredElement;
+        if (declaredElement is not IParametersOwner methodEntity) return;
 
-        if (declaredElement == null)
-        {
-            OurLogger.LogMessage(LoggingLevel.WARN, $"Could not resolve: {element.GetText()}");
-            return;
-        }
-
-        if (declaredElement is not IParametersOwner methodEntity)
-        {
-            // It might be a delegate or property access, ignore
-            return;
-        }
-
-        // 3. Gather info
         string methodName = declaredElement.ShortName;
         IType returnType = methodEntity.ReturnType;
-        
-        // Get containing type (might be null for Local Functions)
-        string containingType = (declaredElement as ITypeMember)?.GetContainingType()?.GetClrName().FullName ?? "Unknown";
+        string containingType =
+            (declaredElement as ITypeMember)?.GetContainingType()?.GetClrName().FullName ?? "Unknown";
 
-        OurLogger.LogMessage(LoggingLevel.WARN, 
-            $"Analyzing Loop Call: '{methodName}' | Type: {containingType} | Return: {returnType?.GetPresentableName(element.Language)}");
-
-        // --- CHECK A: Is it a Hardcoded Synchronous Blocking Method? ---
-        bool isKnownBlockingApi =
-            BlockingMethodNames.Contains(methodName) &&
-            (BlockingTypes.Contains(containingType) ||
-             containingType.StartsWith("System.IO") ||
-             containingType.StartsWith("Microsoft.EntityFrameworkCore"));
-
-        // --- CHECK B: Is it an Async/Task-based method? ---
-        bool isAsyncMethod = IsTaskType(returnType);
-
-        // Log the detection
-        if(isKnownBlockingApi) OurLogger.LogMessage(LoggingLevel.WARN, $"-> Detected as Known Blocking API: {methodName}");
-        if(isAsyncMethod) OurLogger.LogMessage(LoggingLevel.WARN, $"-> Detected as Task-Returning Async: {methodName}");
-
-        if (!isKnownBlockingApi && !isAsyncMethod) 
-            return;
-
-        // --- CHECK C: How is it being used? (.Result / .Wait) ---
-        bool isSyncBlocked = element.IsAccessedWithResultOrWait() ||
-                             element.IsAccessedWithGetAwaiterGetResult();
-
-        if (isSyncBlocked)
-        {
-            OurLogger.LogMessage(LoggingLevel.WARN, $"-> ERROR: Synchronous Block Detected on {methodName}");
-            consumer.AddHighlighting(new BlockingCallInLoopHighlighting(
-                element.GetDocumentRange(),
-                $"Synchronous blocking call (.Result/.Wait()) on '{methodName}' inside loop",
-                Severity.ERROR));
-        }
-        else if (isKnownBlockingApi)
+        // --- CHECK A: Direct Blocking API (Console.WriteLine) ---
+        if (IsKnownBlocking(methodName, containingType))
         {
             consumer.AddHighlighting(new BlockingCallInLoopHighlighting(
                 element.GetDocumentRange(),
                 $"Blocking I/O operation '{methodName}' inside loop",
                 Severity.WARNING));
+            return;
         }
-        else if (isAsyncMethod)
+
+        // --- CHECK B: Async/Task Method (await Test(), Test().Result) ---
+        bool isAsyncMethod = IsTaskType(returnType);
+
+        if (isAsyncMethod)
         {
-            // Warn about await inside loop
+            bool isSyncBlocked = element.IsAccessedWithResultOrWait() ||
+                                 element.IsAccessedWithGetAwaiterGetResult();
+
+            if (isSyncBlocked)
+            {
+                consumer.AddHighlighting(new BlockingCallInLoopHighlighting(
+                    element.GetDocumentRange(),
+                    $"Synchronous blocking call (.Result/.Wait()) on '{methodName}' inside loop",
+                    Severity.ERROR));
+            }
+            else
+            {
+                consumer.AddHighlighting(new BlockingCallInLoopHighlighting(
+                    element.GetDocumentRange(),
+                    $"Async operation '{methodName}' inside loop. Consider batching.",
+                    Severity.WARNING));
+            }
+
+            return;
+        }
+
+        // --- CHECK C: Deep Inspection (NonAsyncTest) ---
+        // If it's not known blocking, and not async, it might be a helper function 
+        // (void NonAsyncTest()) that hides a blocking call inside it.
+
+        // We only check source code we can see (GetDeclarations). 
+        // We don't check external DLLs (declarations will be empty).
+        if (ContainsBlockingCallRecursive(methodEntity, 0))
+        {
             consumer.AddHighlighting(new BlockingCallInLoopHighlighting(
                 element.GetDocumentRange(),
-                $"Async operation '{methodName}' inside loop. Consider batching (Task.WhenAll).",
+                $"Method '{methodName}' contains hidden blocking calls (transitive check)",
                 Severity.WARNING));
         }
     }
+    
+    private bool ContainsBlockingCallRecursive(IParametersOwner method, int depth)
+    {
+        if (depth > MaxRecursionDepth) return false;
 
-    // Helper to check for Task, Task<T>, ValueTask
+        var declarations = method.GetDeclarations();
+        if (declarations.IsEmpty()) return false;
+
+        foreach (var decl in declarations)
+        {
+            if (decl is not ILocalFunctionDeclaration functionDecl) continue;
+            if (functionDecl.Body == null) continue;
+
+            // This is the CORRECT way in 2024.3+
+            foreach (var node in functionDecl.Body.ThisAndDescendants())
+            {
+                if (node is not IInvocationExpression invocation) continue;
+
+                var resolved = invocation.Reference?.Resolve().DeclaredElement;
+                if (resolved is not IParametersOwner targetMethod) continue;
+
+                var targetTypeName = (resolved as ITypeMember)?
+                    .GetContainingType()?.GetClrName().FullName ?? "";
+
+                // Direct blocking call?
+                if (IsKnownBlocking(targetMethod.ShortName, targetTypeName))
+                {
+                    OurLogger.Verbose($"Found blocking call: {targetMethod.ShortName}");
+                    return true;
+                }
+
+                // Recurse into user methods (only if they have source)
+                if (!targetTypeName.StartsWith("System.") &&
+                    !targetTypeName.StartsWith("Microsoft.") &&
+                    targetMethod.GetDeclarations().Count > 0 &&
+                    depth < MaxRecursionDepth)
+                {
+                    if (ContainsBlockingCallRecursive(targetMethod, depth + 1))
+                        return true;
+                }
+            }
+        }
+
+        return false;
+    }
+    
+    private bool IsKnownBlocking(string name, string type)
+    {
+        return BlockingMethodNames.Contains(name) &&
+               (BlockingTypes.Contains(type) ||
+                type.StartsWith("System.IO") ||
+                type.StartsWith("Microsoft.EntityFrameworkCore"));
+    }
+
     private bool IsTaskType(IType type)
     {
         if (type == null) return false;
-        
-        // GetScalarType() handles "Task<string>" -> "Task"
-        var scalar = type.GetScalarType(); 
-        var clrName = scalar?.GetClrName().FullName;
-
-        // Debug logging for types
-        // OurLogger.LogMessage(LoggingLevel.VERBOSE, $"Checking Type: {clrName}");
-
-        if (string.IsNullOrEmpty(clrName)) return false;
-
-        return clrName.StartsWith("System.Threading.Tasks.Task") ||
-               clrName.StartsWith("System.Threading.Tasks.ValueTask");
+        var clrName = type.GetScalarType()?.GetClrName().FullName;
+        return !string.IsNullOrEmpty(clrName) &&
+               (clrName.StartsWith("System.Threading.Tasks.Task") ||
+                clrName.StartsWith("System.Threading.Tasks.ValueTask"));
     }
 }
 
@@ -186,7 +214,7 @@ public static class InvocationExtensions
 
     public static bool IsAccessedWithResultOrWait(this IInvocationExpression invocation)
     {
-        if (invocation.Parent is not IReferenceExpression refExpr) 
+        if (invocation.Parent is not IReferenceExpression refExpr)
             return false;
 
         // Check for .Result
@@ -202,9 +230,9 @@ public static class InvocationExtensions
             // Ensure it's actually called: .Wait() 
             // The Parent of the Reference (.Wait) must be an Invocation (())
             bool isWaitCall = refExpr.Parent is IInvocationExpression;
-            if(isWaitCall) 
+            if (isWaitCall)
                 OurLogger.LogMessage(LoggingLevel.WARN, $"-> Found .Wait() on {invocation.GetText()}");
-            
+
             return isWaitCall;
         }
 
@@ -221,6 +249,7 @@ public static class InvocationExtensions
             OurLogger.LogMessage(LoggingLevel.WARN, $"-> Found .GetAwaiter().GetResult() on {invocation.GetText()}");
             return true;
         }
+
         return false;
     }
 }
