@@ -1,28 +1,18 @@
 using System.Collections.Generic;
 using JetBrains.Decompiler.Ast;
+using JetBrains.Diagnostics;
 using JetBrains.DocumentModel;
 using JetBrains.ReSharper.Feature.Services.Daemon;
 using JetBrains.ReSharper.Psi;
 using JetBrains.ReSharper.Psi.CSharp;
 using JetBrains.ReSharper.Psi.CSharp.Tree;
 using JetBrains.ReSharper.Psi.Tree;
+using JetBrains.Util;
+using JetBrains.Util.Logging;
 using ILoopStatement = JetBrains.ReSharper.Psi.CSharp.Tree.ILoopStatement;
 
 namespace ReSharperPlugin.ResharperPlugin;
 
-[RegisterConfigurableSeverity(
-    BlockingCallInLoopHighlighting.SeverityId,
-    null,
-    HighlightingGroupIds.CodeSmell,
-    Title: "Blocking or I/O operation inside loop",
-    Description:
-    "Performing blocking I/O, database queries, or HTTP calls inside a loop can severely degrade performance.",
-    DefaultSeverity: Severity.WARNING)]
-[ConfigurableSeverityHighlighting(
-    BlockingCallInLoopHighlighting.SeverityId,
-    CSharpLanguage.Name,
-    OverlapResolve = OverlapResolveKind.WARNING,
-    ToolTipFormatString = "Avoid {0} inside loops – consider batching or moving outside")]
 [ElementProblemAnalyzer(typeof(IInvocationExpression))]
 public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpression>
 {
@@ -73,24 +63,37 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
         if (!isBlockingCall) return;
 
         // 3. Extra bad: using .Result / .Wait() / GetAwaiter().GetResult()
-        // bool isSynchronouslyBlocking =
-        //     element.IsAccessedWithResultOrWait() ||
-        //     element.IsAccessedWithGetAwaiterGetResult();
+        bool isSynchronouslyBlocking =
+            element.IsAccessedWithResultOrWait() ||
+            element.IsAccessedWithGetAwaiterGetResult();
 
-        // var severity = isSynchronouslyBlocking ? Severity.ERROR : Severity.WARNING;
-        // var message = isSynchronouslyBlocking
-        //     ? "Synchronous blocking call (.Result/.Wait()) inside loop – will freeze UI/thread"
-        //     : $"Potentially expensive operation '{resolved.ShortName}' inside loop";
+        var severity = isSynchronouslyBlocking ? Severity.ERROR : Severity.WARNING;
+        var message = isSynchronouslyBlocking
+            ? "Synchronous blocking call (.Result/.Wait()) inside loop – will freeze UI/thread"
+            : $"Potentially expensive operation '{resolved.ShortName}' inside loop";
 
-        var severity = Severity.WARNING;
-        var message =
-            $"Potentially expensive operation '{resolved.ShortName}' inside loop";
+        // var severity = Severity.WARNING;
+        // var message =
+        //     $"Método de um estuprado '{resolved.ShortName}' dentro de um loop";
 
 
         consumer.AddHighlighting(new BlockingCallInLoopHighlighting(element.GetDocumentRange(), message, severity));
     }
 }
 
+[RegisterConfigurableSeverity(
+    BlockingCallInLoopHighlighting.SeverityId,
+    null,
+    HighlightingGroupIds.CodeSmell,
+    Title: "Blocking or I/O operation inside loop",
+    Description:
+    "Performing blocking I/O, database queries, or HTTP calls inside a loop can severely degrade performance.",
+    DefaultSeverity: Severity.WARNING)]
+[ConfigurableSeverityHighlighting(
+    BlockingCallInLoopHighlighting.SeverityId,
+    CSharpLanguage.Name,
+    OverlapResolve = OverlapResolveKind.WARNING,
+    ToolTipFormatString = "Avoid {0} inside loops – consider batching or moving outside")]
 public class BlockingCallInLoopHighlighting : IHighlighting
 {
     public const string SeverityId = "BlockingCallInLoopWarning";
@@ -115,21 +118,51 @@ public class BlockingCallInLoopHighlighting : IHighlighting
 // Extension helpers
 public static class InvocationExtensions
 {
+    // 1. Create the Logger instance
+    private static readonly ILogger OurLogger = Logger.GetLogger(typeof(InvocationExtensions));
+
     public static bool IsAccessedWithResultOrWait(this IInvocationExpression invocation)
     {
-        var parent = invocation.Parent;
-        return parent is IMethodDeclaration memberAccess &&
-               (memberAccess.NameIdentifier?.Name == "Result" ||
-                memberAccess.NameIdentifier?.Name == "Wait");
+        // OPTIONAL: Log the text of the code being analyzed to see what's happening
+        // invocation.GetText() returns the source code string of that node
+        OurLogger.Verbose($"Analyzing: {invocation.GetText()}");
+
+        if (invocation.Parent is not IReferenceExpression refExpr) 
+            return false;
+
+        OurLogger.Verbose($"Parent is Reference: {refExpr.NameIdentifier?.Name}");
+
+        if (refExpr.NameIdentifier?.Name == "Result")
+        {
+            OurLogger.LogMessage(LoggingLevel.WARN, $"Found .Result usage in: {invocation.GetText()}");
+            return true;
+        }
+
+        if (refExpr.NameIdentifier?.Name == "Wait")
+        {
+            bool isWaitCall = refExpr.Parent is IInvocationExpression;
+            if(isWaitCall)
+            {
+                OurLogger.LogMessage(LoggingLevel.WARN, $"Found .Wait() usage in: {invocation.GetText()}");
+            }
+            return isWaitCall;
+        }
+
+        return false;
     }
 
     public static bool IsAccessedWithGetAwaiterGetResult(this IInvocationExpression invocation)
     {
-        if (invocation.Parent is IInvocationExpression getResult &&
-            getResult.InvokedExpression is IMethodDeclaration { NameIdentifier.Name: "GetResult" } &&
-            getResult.Parent is IMethodDeclaration awaiter &&
-            awaiter.NameIdentifier?.Name == "GetAwaiter")
+        // You can use .LogMessage(LoggingLevel.WARN, ...) to force it to appear 
+        // even if Verbose logging isn't enabled in settings.
+        
+        if (invocation.Parent is IReferenceExpression { NameIdentifier.Name: "GetAwaiter" } getAwaiterRef &&
+            getAwaiterRef.Parent is IInvocationExpression getAwaiterInvoke &&
+            getAwaiterInvoke.Parent is IReferenceExpression { NameIdentifier.Name: "GetResult" } getResultRef)
+        {
+            OurLogger.LogMessage(LoggingLevel.WARN, $"Found .GetAwaiter().GetResult() in: {invocation.GetText()}");
             return true;
+        }
 
         return false;
     }
