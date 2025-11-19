@@ -116,6 +116,8 @@ public class BlockingCallInLoopAnalyzer : ElementProblemAnalyzer<IInvocationExpr
 
         foreach (var decl in declarations)
         {
+            // TODO: Testar com mais FunctionsDeclarations...
+            // if (decl is not ICSharpFunctionDeclaration functionDecl) continue;
             if (decl is not ILocalFunctionDeclaration functionDecl) continue;
             if (functionDecl.Body == null) continue;
 
